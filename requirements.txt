@@ -1,0 +1,27 @@
+# Core prototype (src/vietnamese_phonology.py, telex_engine.py, qwerty_noise.py,
+# candidate_generator.py, contextual_scorer.py [statistical mode], evaluate.py)
+# runs with Python standard library only (zero external dependencies).
+
+# Optional / Recommended for Neural Models (BamiBERT, BARTpho, nrl-ai Nom, Qwen SLM)
+# Recommended Python version: 3.11 (for full PyTorch CUDA & wheel compatibility)
+torch>=2.3.0
+transformers>=4.46.0
+datasets>=2.20.0
+accelerate>=0.34.0
+peft>=0.13.0
+sentencepiece>=0.2.0
+protobuf>=4.25.0
+onnxruntime>=1.19.0
+optimum>=1.22.0
+numpy>=1.26.0
+tqdm>=4.66.0
+
+# Optional: run GGUF Q4_K_M models exported from Kaggle/Colab locally on laptop (ultra-fast!)
+# pip install llama-cpp-python
+
+# Optional: benchmark against nrl-ai Nom directly
+# pip install "nom-vn[diacritic-hf]"
+
+# Optional: build Grammarly-style local API demo
+# fastapi>=0.115.0
+# uvicorn>=0.30.0

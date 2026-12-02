@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Model weights & large binary checkpoints (GitHub limit is 100 MB/file; host on Hugging Face instead)
+checkpoints/
+*.gguf
+*.bin
+*.safetensors
+*.onnx
+*.pt
+*.pth
+
+# Personal user memory & continual learning logs (private local data)
+data/user_memory/
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
