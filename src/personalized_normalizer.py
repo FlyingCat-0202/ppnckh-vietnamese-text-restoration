@@ -15,10 +15,20 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .contextual_scorer import ViTelexNormalizer
+from .keystroke_guardrail import (
+    UNAMBIGUOUS_REVERSE_IME_MAP,
+    apply_surgical_keystroke_guardrail,
+    sentence_accent_ratio,
+)
 from .teencode_lexicon import PRESERVED_TEENCODE_TOKENS, PROTECTED_CODE_SWITCH_WORDS
 from .telex_preprocessor import TelexKeystrokePreprocessor
 from .user_style_memory import LearnedUpdate, UserStyleMemory
-from .vietnamese_phonology import is_valid_vietnamese_syllable, normalize_nfc, strip_all_diacritics
+from .vietnamese_phonology import (
+    HIGH_FREQ_SYLLABLES,
+    is_valid_vietnamese_syllable,
+    normalize_nfc,
+    strip_all_diacritics,
+)
 from .word_splitter import VietnameseWordSplitter
 
 _WORD_CLEAN_RE = re.compile(r"[A-Za-zÀ-ỹà-ỹĐđ]+", re.UNICODE)
@@ -71,8 +81,13 @@ def extract_dialogue_entities(dialogue_turns: Sequence[str], max_turns: int = 5)
             # Case A: Mid-sentence Capitalized Proper Name (e.g. 'Tú', 'Khoa', 'Linh', 'Hùng') -> high value!
             if idx > 0 and w[0].isupper() and is_valid_vietnamese_syllable(low):
                 entity_map[ascii_root] = w
-            # Case B: Accented content word (only store if no proper noun already occupies ascii_root)
-            elif not w.isascii() and is_valid_vietnamese_syllable(low):
+            # Case B: Accented content word — ONLY store if `ascii_root` is NOT already a common valid
+            # toneless Vietnamese word (prevents 'tại chỗ' from turning next turn's 'cho biết' into 'chỗ biết'!)
+            elif (
+                not w.isascii()
+                and is_valid_vietnamese_syllable(low)
+                and HIGH_FREQ_SYLLABLES.get(ascii_root, 0.0) < 8.4
+            ):
                 prev = entity_map.get(ascii_root)
                 if prev is None or not prev[0].isupper():
                     entity_map[ascii_root] = low
@@ -101,8 +116,10 @@ class PersonalizedDialogueSLM:
         if base_predict_fn is None:
             fallback_norm = ViTelexNormalizer()
             self.base_predict_fn = lambda s: fallback_norm.normalize(s, mode="preserve").normalized
+            self.is_neural_slm = False
         else:
             self.base_predict_fn = base_predict_fn
+            self.is_neural_slm = True
 
         # Per-contact active conversation history buffer
         self.conversations: Dict[str, List[str]] = {}
@@ -157,6 +174,23 @@ class PersonalizedDialogueSLM:
         turns = list(external_context) if external_context is not None else self.get_recent_turns(contact_id)
         turns_window = turns[-self.max_context_turns :]
 
+        # Step 00: Fast Probabilistic Bilingual Language Identification (Viterbi HMM LID)
+        # If the user is typing an English sentence/clause ('how does', 'what is this', etc.), leave it 100% untouched!
+        lid = self.telex_preprocessor.lid
+        if lid.is_predominantly_english(raw_clean) and not any(
+            w.lower() in UNAMBIGUOUS_REVERSE_IME_MAP for w in raw_clean.split()
+        ):
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            return PersonalizedResult(
+                raw_input=raw_clean,
+                base_slm_output=raw_clean,
+                final_output=raw_clean,
+                contact_id=contact_id,
+                dialogue_context_used=turns_window,
+                applied_notes=["LID: Câu tiếng Anh (giữ nguyên 100%)"],
+                latency_ms=round(dt_ms, 2),
+            )
+
         # Step 0A: Pre-SLM Run-On Word Splitting ('nhuv' -> 'nhu v', 'truioi' -> 'troi oi', 'mafchuwri' -> 'maf chuwri')
         split_overrides = self.style_memory.split_overrides if self.enable_style_memory else None
         pre_split_text, splits_applied = self.word_splitter.split_sentence(
@@ -167,17 +201,37 @@ class PersonalizedDialogueSLM:
         aligned_raw_text, space_notes = self.telex_preprocessor.realign_sentence_spaces(pre_split_text)
         pre_slm_text, telex_notes = self.telex_preprocessor.preprocess_sentence(aligned_raw_text)
 
-        # Step 1: Base SLM restoration on the cleanly spaced & Telex-decoded sentence
-        base_out = normalize_nfc(self.base_predict_fn(pre_slm_text).strip())
+        # Step 1: Base SLM restoration + Surgical Per-Token Keystroke & English-Island Guardrail
+        slm_input = (
+            self.telex_preprocessor.demote_suspect_unikey_modifiers(pre_slm_text)
+            if self.is_neural_slm
+            else pre_slm_text
+        )
+        en_tags = lid.tag_tokens(slm_input.split())
+        en_mask = [tg == "EN" for tg in en_tags]
+        raw_base_out = normalize_nfc(self.base_predict_fn(slm_input).strip())
+        base_out, guard_notes = apply_surgical_keystroke_guardrail(
+            raw_input=aligned_raw_text,
+            pre_slm_text=slm_input,
+            slm_pred=raw_base_out,
+            extra_protected=set(self.style_memory.personal_entities.keys()),
+            en_mask=en_mask,
+        )
 
-        # Step 2: Dialogue Entity & Topic Grounding
-        dial_entities = extract_dialogue_entities(turns_window, self.max_context_turns) if self.enable_dialogue_context else {}
+        # Step 2: Dialogue Entity & Topic Grounding (disabled when input already has >=50% diacritics / Active-IME!)
+        active_ime = sentence_accent_ratio(aligned_raw_text.split()) >= 0.50
+        dial_entities = (
+            extract_dialogue_entities(turns_window, self.max_context_turns)
+            if (self.enable_dialogue_context and not active_ime)
+            else {}
+        )
 
         # Step 3: UserStyleMemory & Dialogue Refinement
         applied_notes: List[str] = (
             [f"Tách từ dính chữ: '{orig_tok}' -> '{sp_tok}'" for orig_tok, sp_tok in splits_applied]
             + space_notes
             + telex_notes
+            + guard_notes
         )
         if self.enable_style_memory or self.enable_dialogue_context:
             # Keep raw_words anchored to `aligned_raw_text` so shifted words ('al af' -> 'a laf') align cleanly!
@@ -190,6 +244,12 @@ class PersonalizedDialogueSLM:
                     contact_id=contact_id,
                     dialogue_entities=dial_entities if self.enable_dialogue_context else None,
                 )
+                # Ensure UserStyleMemory never overwrites Viterbi-HMM English island tokens ('can', 'it', 'me', 'how')
+                if len(refined_words) == len(en_mask):
+                    slm_in_toks = slm_input.split()
+                    for idx_m, is_en in enumerate(en_mask):
+                        if is_en and idx_m < len(slm_in_toks):
+                            refined_words[idx_m] = slm_in_toks[idx_m]
                 applied_notes.extend(mem_notes)
             else:
                 # Ablation mode: Dialogue Context ONLY (no UserStyleMemory)

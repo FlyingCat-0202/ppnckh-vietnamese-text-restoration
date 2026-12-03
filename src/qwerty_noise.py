@@ -164,6 +164,11 @@ def simulate_telex_slip(syllable: str, rng: random.Random) -> Tuple[str, str]:
             top_nbrs = [k for k, d in nbrs if d <= 1.25] or [nbrs[0][0]]
             new_ch = rng.choice(top_nbrs)
             mutated = tx[:pos] + new_ch + tx[pos + 1:]
+            # 45% of the time, simulate UniKey/EVKey ON (composing `looif` -> real-word typo `lồi`!)
+            if rng.random() < 0.45:
+                comp_mut = compose_telex(mutated)
+                if comp_mut != syllable and not comp_mut.isascii():
+                    return comp_mut, "unikey_composed_sub"
             return mutated, "telex_qwerty_sub"
 
     if op == "transpose" and len(tx) >= 3:

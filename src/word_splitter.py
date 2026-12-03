@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional, Set, Tuple
 
+from .english_lexicon import is_english_word
 from .qwerty_noise import weighted_telex_distance
 from .teencode_lexicon import PRESERVED_TEENCODE_TOKENS, PROTECTED_CODE_SWITCH_WORDS
 from .telex_engine import compose_telex, decompose_to_telex
@@ -154,7 +155,12 @@ class VietnameseWordSplitter:
             return True
         if not all(ch.isalpha() for ch in low):
             return True
-        if low in PROTECTED_CODE_SWITCH_WORDS or low in PRESERVED_TEENCODE_TOKENS or low in LOANWORD_NO_SPLIT:
+        if (
+            low in PROTECTED_CODE_SWITCH_WORDS
+            or low in PRESERVED_TEENCODE_TOKENS
+            or low in LOANWORD_NO_SPLIT
+            or is_english_word(low)
+        ):
             return True
         # 1. Valid Vietnamese syllable (accented or bare)
         if is_valid_vietnamese_syllable(low):
@@ -283,6 +289,24 @@ class VietnameseWordSplitter:
         if avg_quality < 7.8 and not has_bigram_support:
             return [clean]
 
+        # Anti-Foreign/English CV+CV Chopping Guard:
+        # Reject pure-ASCII splits consisting exclusively of short <=2-char open CV shards
+        # (`de+le+te` from `delete`, `re+mo+te` from `remote`, `ho+me` from `home`, `ka+ra+te` from `karate`)
+        # when there is NO bigram support, NO chat clitic, NO teencode, and NO Telex composition.
+        if (
+            low.isascii()
+            and not has_bigram_support
+            and all(
+                len(p) <= 2
+                and p not in FINAL_CHAT_CLITICS
+                and p not in INITIAL_PRONOUN_CLITICS
+                and p not in MULTI_CHAR_TEENCODE_SCORES
+                and compose_telex(p) == p
+                for p in pieces
+            )
+        ):
+            return [clean]
+
         # Normalize colloquial 'trui oi' -> 'troi oi' so downstream SLM restores 'trời ơi' reliably
         for k in range(len(pieces) - 1):
             if pieces[k] == "trui" and pieces[k + 1] == "oi":
@@ -304,20 +328,36 @@ class VietnameseWordSplitter:
         Returns `(pre_split_text, list_of_(original_token, split_str))`.
         """
         import re
+        from .language_identifier import get_language_identifier
+
+        norm_t = normalize_nfc(text)
+        lid = get_language_identifier()
+        if lid.is_predominantly_english(norm_t):
+            return norm_t, []
 
         token_re = re.compile(r"([A-Za-zÀ-ỹà-ỹĐđ0-9_@#/:\.-]+)|(\s+|[^\w\s])", re.UNICODE)
-        out_parts: List[str] = []
-        splits_applied: List[Tuple[str, str]] = []
-
-        for m in token_re.finditer(normalize_nfc(text)):
+        parts: List[Tuple[bool, str]] = []
+        for m in token_re.finditer(norm_t):
             word_part, sep_part = m.group(1), m.group(2)
             if word_part is not None:
-                pieces = self.split_token(word_part, user_split_overrides=user_split_overrides)
-                joined = " ".join(pieces)
-                if len(pieces) > 1:
-                    splits_applied.append((word_part, joined))
-                out_parts.append(joined)
+                parts.append((True, word_part))
             elif sep_part is not None:
-                out_parts.append(sep_part)
+                parts.append((False, sep_part))
+
+        w_indices = [i for i, (is_w, _) in enumerate(parts) if is_w]
+        en_tags = lid.tag_tokens([parts[i][1] for i in w_indices])
+        en_idx_set = {w_indices[pos] for pos, tg in enumerate(en_tags) if tg == "EN"}
+
+        out_parts: List[str] = []
+        splits_applied: List[Tuple[str, str]] = []
+        for idx, (is_w, chunk) in enumerate(parts):
+            if not is_w or idx in en_idx_set:
+                out_parts.append(chunk)
+                continue
+            pieces = self.split_token(chunk, user_split_overrides=user_split_overrides)
+            joined = " ".join(pieces)
+            if len(pieces) > 1:
+                splits_applied.append((chunk, joined))
+            out_parts.append(joined)
 
         return "".join(out_parts), splits_applied

@@ -26,14 +26,22 @@ from __future__ import annotations
 import re
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+from .english_lexicon import is_english_word
+from .keystroke_guardrail import UNAMBIGUOUS_REVERSE_IME_MAP, compose_vni_token
+from .language_identifier import BilingualLanguageIdentifier
 from .teencode_lexicon import PRESERVED_TEENCODE_TOKENS, PROTECTED_CODE_SWITCH_WORDS
 from .telex_engine import compose_telex
 from .vietnamese_phonology import (
-     HIGH_FREQ_SYLLABLES,
+    CHAR_TO_VOWEL_TONE,
+    HIGH_FREQ_SYLLABLES,
+    VOWEL_TONE_TABLE,
+    apply_tone_to_rhyme,
     build_syllable_lexicon,
     is_valid_vietnamese_syllable,
     normalize_nfc,
+    parse_syllable,
     strip_all_diacritics,
+    strip_tone_only,
 )
 from .word_splitter import LOANWORD_NO_SPLIT
 
@@ -88,9 +96,102 @@ VOWEL_DEBOUNCE_COMPOUNDS: Set[Tuple[str, str]] = {
     ("máy", "lạnh"), ("máy", "giặt"), ("máy", "in"), ("máy", "móc"), ("máy", "chiếu"),
     ("xe", "máy"), ("thang", "máy"), ("nhà", "máy"), ("phòng", "máy"),
     ("báo", "cáo"), ("cá", "nhân"), ("quá", "trình"), ("giá", "trị"), ("khá", "năng"),
+    ("nghe", "lời"), ("trả", "lời"), ("nói", "lời"), ("vâng", "lời"), ("xin", "lỗi"),
+    ("vấn", "đề"), ("cơ", "hội"), ("thời", "gian"), ("thời", "tiết"), ("mọi", "người"),
+    ("trời", "đất"),
 }
 
+# Ghost toneless modified-vowel typos produced when UniKey/EVKey is ON and the tone key is missed
+UNIKEY_MISSED_TONE_WORDS: Dict[str, str] = {
+    "trơi": "trời",
+    "rôi": "rồi",
+}
+UNIKEY_MISSED_TONE_BIGRAMS: Dict[Tuple[str, str], str] = {
+    ("bây", "giơ"): "giờ",
+    ("bao", "giơ"): "giờ",
+}
+
+# Closed-class inventory of genuine Vietnamese syllables with rhymes `ươi, ươn, ươm, ươp, ươt`.
+# Any other combinatorially valid `ươ*` syllable (e.g. `mưới`, `vưới`, `thười`, `lướp`, `hượp`, `hươn`, `đươn`, `sướm`)
+# occurs when UniKey/EVKey is ON and `w` is pressed BEFORE `o` (`m+w+o+i+s` -> `mưới` instead of `mới`!).
+REAL_UO_HORN_SYLLABLES: Set[str] = {
+    # ươi
+    "ươi", "đười", "bươi", "bưởi", "chưởi", "cười", "cưới", "cưỡi", "dưới", "gưởi",
+    "lười", "lưới", "lưỡi", "mươi", "mười", "ngươi", "người",
+    "rươi", "rưới", "rười", "rưỡi", "rượi", "sưởi", "tươi", "tưới",
+    # ươn
+    "ưỡn", "đườn", "đưỡn", "bươn", "chườn", "lươn", "lườn", "lượn",
+    "mướn", "mượn", "rướn", "rườn", "sườn", "trườn", "vươn", "vướn", "vườn",
+    # ươm
+    "ươm", "ướm", "bướm", "cườm", "đượm", "gươm", "gườm", "lườm", "lượm", "nườm", "rườm", "tươm",
+    # ươp
+    "ướp", "cướp", "mướp", "nượp", "tướp",
+    # ươt
+    "ướt", "khướt", "lướt", "lượt", "mướt", "mượt", "rượt", "sượt", "thướt", "trượt", "vượt",
+}
+
+# Closed-class inventory of genuine Vietnamese syllables with rhymes `ưc, ưp`.
+# Any other `ưc/ưp` syllable (e.g. `nhực`, `phực`, `tực`, `gực`, `lức`, `giứp`, `chựp`)
+# occurs when UniKey/EVKey is ON and stray `w` adds a horn to `u` (`nhục` -> `nhực`, `giúp` -> `giứp`).
+REAL_UC_UP_SYLLABLES: Set[str] = {
+    "ức", "ực", "bức", "bực", "chức", "chực", "cức", "cực", "đức", "đực", "hực",
+    "lực", "mức", "mực", "ngực", "nhức", "nức", "nực", "phức", "rức", "rực",
+    "sức", "sực", "thức", "thực", "trực", "tức", "vức", "vực", "xức",
+    "hựp", "bựp",
+}
+
+
+def _fix_unikey_horn_typo(low: str) -> Optional[str]:
+    """Repair UniKey/EVKey `w`-before-`o` (`mưới`->`mới`) and stray-`w` horn (`nhực`->`nhục`) ghost syllables."""
+    parsed = parse_syllable(low)
+    if parsed is None:
+        return None
+    onset, rhyme, tone_id = parsed
+
+    # 1. `w` typed before `o` in UniKey: `<onset>+w+o...` -> `<onset>ư+o...` (`mưới` -> `mới`, `lướp` -> `lớp`)
+    if rhyme in ("ươi", "ươn", "ươm", "ươp", "ươt") and low not in REAL_UO_HORN_SYLLABLES:
+        cand = onset + apply_tone_to_rhyme(rhyme[1:], tone_id, onset=onset)
+        if is_valid_vietnamese_syllable(cand):
+            return cand
+
+    # 2. Stray `w` horn on `-uc` / `-up` in UniKey (`nhực` -> `nhục`, `phực` -> `phục`, `lức` -> `lúc`, `giứp` -> `giúp`)
+    if rhyme in ("ưc", "ưp") and low not in REAL_UC_UP_SYLLABLES:
+        cand = onset + apply_tone_to_rhyme("u" + rhyme[1:], tone_id, onset=onset)
+        if is_valid_vietnamese_syllable(cand):
+            return cand
+
+    return None
+
+
+def _vowel_modifier_variants_keep_tone(word: str) -> List[str]:
+    """Generate same-tone vowel-modifier alternatives (`â<->ă<->a`, `ê<->e`, `ô<->ơ<->o`, `ư<->u`), e.g. `'mấy'->'máy'`, `'lồi'->'lời'`, `'đát'->'đất'`."""
+    remap: Dict[str, Tuple[str, ...]] = {
+        "â": ("a", "ă"),
+        "ă": ("a", "â"),
+        "a": ("â", "ă"),
+        "ê": ("e",),
+        "e": ("ê",),
+        "ô": ("ơ", "o"),
+        "ơ": ("ô", "o"),
+        "o": ("ô", "ơ"),
+        "ư": ("u",),
+    }
+    out: List[str] = []
+    chars = list(word)
+    for i, ch in enumerate(chars):
+        if ch in CHAR_TO_VOWEL_TONE:
+            base_v, tone_id = CHAR_TO_VOWEL_TONE[ch]
+            if base_v in remap:
+                for alt_v in remap[base_v]:
+                    mut = list(chars)
+                    mut[i] = VOWEL_TONE_TABLE[alt_v][tone_id]
+                    out.append("".join(mut))
+                break
+    return out
+
 _TOKEN_RE = re.compile(r"([A-Za-zÀ-ỹà-ỹĐđ0-9_@#/:\.-]+)|(\s+|[^\w\s])", re.UNICODE)
+_VIQR_TRAIL_RE = re.compile(r"(?<![`\w])([A-Za-z]{2,6})(`|~)(?=\s|$|[,\.\!\?])")
+_REPEAT_TONE_RE = re.compile(r"^([a-z]{1,6}?)([sfrxj])\2+$")
 
 
 def _has_explicit_telex_struct(low: str) -> bool:
@@ -123,6 +224,8 @@ class TelexKeystrokePreprocessor:
             if freq >= 7.0 or syl in HIGH_FREQ_SYLLABLES:
                 self._index_truncations_of_syllable(syl)
 
+        self.lid = BilingualLanguageIdentifier(lexicon=self.lexicon)
+
     def _index_truncations_of_syllable(self, syl: str) -> None:
         # 1. Single-character deletions (keep len >= 2 and must retain non-ASCII diacritics)
         if len(syl) >= 3:
@@ -150,6 +253,7 @@ class TelexKeystrokePreprocessor:
             or low in PRESERVED_TEENCODE_TOKENS
             or low in LOANWORD_NO_SPLIT
             or low in EXTRA_SLANG_KEEP
+            or is_english_word(low)
         ):
             return True
         if is_valid_vietnamese_syllable(low):
@@ -170,7 +274,10 @@ class TelexKeystrokePreprocessor:
 
         # 1. Protected English / tech / loanwords (only len >= 2 so single letters like 'l' don't sneak in)
         if len(low) >= 2 and (
-            low in PROTECTED_CODE_SWITCH_WORDS or low in LOANWORD_NO_SPLIT or low in EXTRA_SLANG_KEEP
+            low in PROTECTED_CODE_SWITCH_WORDS
+            or low in LOANWORD_NO_SPLIT
+            or low in EXTRA_SLANG_KEEP
+            or is_english_word(low)
         ):
             return 9.0
 
@@ -361,6 +468,44 @@ class TelexKeystrokePreprocessor:
 
         return best_syl
 
+    def _complete_stop_coda_tone(
+        self,
+        toneless_stop_syl: str,
+        prev_word: str = "",
+        next_word: str = "",
+    ) -> Optional[str]:
+        """Recover missed tone (`sắc` vs `nặng`) when UniKey/EVKey is ON and a stop-coda word has no tone (`đươc`->`được`, `biêt`->`biết`, `viêc`->`việc`)."""
+        if not toneless_stop_syl.endswith(("c", "ch", "p", "t")):
+            return None
+        toneless, tone_id = strip_tone_only(toneless_stop_syl)
+        if tone_id != 0:
+            return None
+
+        prev_asc = strip_all_diacritics(prev_word.lower()) if prev_word else ""
+        next_asc = strip_all_diacritics(next_word.lower()) if next_word else ""
+        best_syl: Optional[str] = None
+        best_score = -1e9
+        for cand_tone in (2, 5):  # sắc (2), nặng (5)
+            # Split onset from rhyme via vowel start
+            v_indices = [i for i, ch in enumerate(toneless) if ch in VOWEL_TONE_TABLE]
+            if not v_indices:
+                return None
+            v0 = v_indices[0]
+            # Keep 'qu' or 'gi' onset intact if applicable
+            if v0 >= 1 and toneless[: v0 + 1] in ("qu", "gi") and len(v_indices) >= 2:
+                v0 = v_indices[1]
+            cand = toneless[:v0] + apply_tone_to_rhyme(toneless[v0:], cand_tone, onset=toneless[:v0])
+            if is_valid_vietnamese_syllable(cand):
+                sc = self.lexicon.get(cand, 4.2)
+                if prev_asc:
+                    sc += TRUNCATED_CONTEXT_LEFT.get((prev_asc, cand), 0.0)
+                if next_asc:
+                    sc += TRUNCATED_CONTEXT_RIGHT.get((cand, next_asc), 0.0)
+                if sc > best_score:
+                    best_score = sc
+                    best_syl = cand
+        return best_syl
+
     def preprocess_token(
         self,
         token: str,
@@ -371,12 +516,52 @@ class TelexKeystrokePreprocessor:
         clean = normalize_nfc(token)
         low = clean.lower()
 
+        # 0. Reverse-IME English recovery (`mêting`->`meeting`, `rêviư`->`review`, `ưeb`->`web`, `ưao`->`wao`)
+        if low in UNAMBIGUOUS_REVERSE_IME_MAP:
+            res = _match_case(clean, UNAMBIGUOUS_REVERSE_IME_MAP[low])
+            return res, f"Khôi phục tiếng Anh dính Telex: '{clean}' -> '{res}'"
+
+        # 0b. VNI digit keystrokes (`d9i`->`đi`, `ho5c`->`học`, `tie61ng`->`tiếng`)
+        if clean.isascii() and any(c.isdigit() for c in low) and any(c.isalpha() for c in low):
+            vni_comp = compose_vni_token(low)
+            if vni_comp != low:
+                res = _match_case(clean, vni_comp)
+                return res, f"VNI: '{clean}' -> '{res}'"
+
+        # 0c. Expressive trailing Telex tone-key hold (`mafff` -> `maf` -> `mà`)
+        if low.isascii():
+            m_rep = _REPEAT_TONE_RE.match(low)
+            if m_rep:
+                collapsed = m_rep.group(1) + m_rep.group(2)
+                rep_comp = compose_telex(collapsed)
+                if rep_comp != collapsed and is_valid_vietnamese_syllable(rep_comp):
+                    res = _match_case(clean, rep_comp)
+                    return res, f"Gỡ kéo dài phím dấu: '{clean}' -> '{res}'"
+
+        # Check ghost UniKey typos BEFORE untouched check ('trơi'->'trời', 'mưới'->'mới', 'nhực'->'nhục')
+        if not low.isascii():
+            prev_low = normalize_nfc(prev_word.lower()) if prev_word else ""
+            if low in UNIKEY_MISSED_TONE_WORDS:
+                res = _match_case(clean, UNIKEY_MISSED_TONE_WORDS[low])
+                return res, f"Khôi phục dấu thanh (UniKey): '{clean}' -> '{res}'"
+            if (prev_low, low) in UNIKEY_MISSED_TONE_BIGRAMS:
+                res = _match_case(clean, UNIKEY_MISSED_TONE_BIGRAMS[(prev_low, low)])
+                return res, f"Khôi phục dấu thanh (UniKey): '{clean}' -> '{res}'"
+            dehorned = _fix_unikey_horn_typo(low)
+            if dehorned is not None:
+                res = _match_case(clean, dehorned)
+                return res, f"Sửa nhầm dấu móc UniKey: '{clean}' -> '{res}'"
+
         if self.is_untouched_token(clean):
             return clean, None
 
         # Branch A: Already contains non-ASCII Vietnamese diacritics, YET violates syllable structure!
-        # Examples: 'liệ', 'đượ', 'ngườ', 'muố', 'trườ', 'việ', 'tiế', 'chuyệ', 'nhưg', 'thíc'
+        # Examples: 'liệ', 'đượ', 'ngườ', 'muố', 'trườ', 'việ', 'nhưg', 'thíc' OR stop-coda 'đươc', 'biêt', 'viêc'
         if not low.isascii():
+            toned_stop = self._complete_stop_coda_tone(low, prev_word=prev_word, next_word=next_word)
+            if toned_stop is not None:
+                res = _match_case(clean, toned_stop)
+                return res, f"Khôi phục dấu thanh (UniKey): '{clean}' -> '{res}'"
             completed = self._complete_truncated(low, prev_word=prev_word, next_word=next_word)
             if completed is not None:
                 res = _match_case(clean, completed)
@@ -452,10 +637,15 @@ class TelexKeystrokePreprocessor:
 
         word_indices = [idx for idx, (is_w, _) in enumerate(parts) if is_w]
         words = [parts[idx][1] for idx in word_indices]
+        if self.lid.is_predominantly_english(text):
+            return normalize_nfc(text), []
+        en_tags = self.lid.tag_tokens(words)
         notes: List[str] = []
         out_parts = list(parts)
 
         for w_pos in range(len(word_indices) - 1):
+            if en_tags[w_pos] == "EN" or en_tags[w_pos + 1] == "EN":
+                continue
             idx_a = word_indices[w_pos]
             idx_b = word_indices[w_pos + 1]
             between = "".join(parts[k][1] for k in range(idx_a + 1, idx_b))
@@ -472,8 +662,28 @@ class TelexKeystrokePreprocessor:
         return "".join(tok for _, tok in out_parts), notes
 
     def preprocess_sentence(self, text: str) -> Tuple[str, List[str]]:
-        """Apply space re-alignment, Telex composition, transposition & truncated-syllable recovery."""
-        aligned_text, notes = self.realign_sentence_spaces(text)
+        """Apply VIQR normalization, space re-alignment, Telex/VNI/Reverse-IME & truncated-syllable recovery."""
+        norm_in = normalize_nfc(text)
+        # Fast exit for pure/predominantly English sentences (unless containing Reverse-IME corrupted words)
+        if self.lid.is_predominantly_english(norm_in) and not any(
+            w.lower() in UNAMBIGUOUS_REVERSE_IME_MAP for w in norm_in.split()
+        ):
+            return norm_in, []
+        viqr_notes: List[str] = []
+
+        def _viqr_sub(m: re.Match[str]) -> str:
+            stem, mark = m.group(1), m.group(2)
+            t_key = "f" if mark == "`" else "x"
+            cand = compose_telex((stem + t_key).lower())
+            if is_valid_vietnamese_syllable(cand):
+                fixed_v = _match_case(stem, cand)
+                viqr_notes.append(f"VIQR: '{stem}{mark}' -> '{fixed_v}'")
+                return fixed_v
+            return m.group(0)
+
+        norm_in = _VIQR_TRAIL_RE.sub(_viqr_sub, norm_in)
+        aligned_text, space_notes = self.realign_sentence_spaces(norm_in)
+        notes = viqr_notes + space_notes
         parts: List[Tuple[bool, str]] = []
         for m in _TOKEN_RE.finditer(aligned_text):
             word_part, sep_part = m.group(1), m.group(2)
@@ -484,11 +694,15 @@ class TelexKeystrokePreprocessor:
 
         word_indices = [idx for idx, (is_w, _) in enumerate(parts) if is_w]
         words = [parts[idx][1] for idx in word_indices]
+        en_tags = self.lid.tag_tokens(words)
         out_parts = list(parts)
 
         # Pass 2: Token-level Telex composition, transposition recovery & truncated syllable completion
         raw_snapshot = list(words)
         for w_pos, part_idx in enumerate(word_indices):
+            if en_tags[w_pos] == "EN":
+                # Freeze English island tokens ('how', 'does', 'why', 'it', 'work', 'transaction')!
+                continue
             prev_w = words[w_pos - 1] if w_pos > 0 else ""
             next_w = words[w_pos + 1] if w_pos + 1 < len(words) else ""
             fixed, note = self.preprocess_token(words[w_pos], prev_word=prev_w, next_word=next_w)
@@ -497,33 +711,77 @@ class TelexKeystrokePreprocessor:
             if note:
                 notes.append(note)
 
-        # Pass 3: Contextual Vowel Double-Tap Debounce ('maasy aro' -> 'mấy ảo' => 'máy ảo'!)
+        # Pass 3: Contextual Vowel Double-Tap Debounce (works BOTH for raw Telex 'maasy aro' AND UniKey-ON 'mấy ảo' => 'máy ảo'!)
         for w_pos, part_idx in enumerate(word_indices):
-            raw_low = raw_snapshot[w_pos].lower()
-            if not raw_low.isascii():
+            if en_tags[w_pos] == "EN":
                 continue
-            for dbl, sgl in (("aa", "a"), ("ee", "e"), ("oo", "o")):
-                if dbl in raw_low:
-                    debounced_raw = raw_low.replace(dbl, sgl, 1)
-                    debounced_syl = compose_telex(debounced_raw)
-                    curr_low = words[w_pos].lower()
-                    if debounced_syl != curr_low and is_valid_vietnamese_syllable(debounced_syl):
-                        prev_low = words[w_pos - 1].lower() if w_pos > 0 else ""
-                        next_low = words[w_pos + 1].lower() if w_pos + 1 < len(words) else ""
-                        if (
-                            (prev_low, debounced_syl) in VOWEL_DEBOUNCE_COMPOUNDS
-                            or (debounced_syl, next_low) in VOWEL_DEBOUNCE_COMPOUNDS
-                        ) and not (
-                            (prev_low, curr_low) in VOWEL_DEBOUNCE_COMPOUNDS
-                            or (curr_low, next_low) in VOWEL_DEBOUNCE_COMPOUNDS
-                        ):
-                            fixed_db = _match_case(raw_snapshot[w_pos], debounced_syl)
-                            words[w_pos] = fixed_db
-                            out_parts[part_idx] = (True, fixed_db)
-                            notes.append(f"Gỡ lặp phím nguyên âm: '{raw_snapshot[w_pos]}' -> '{fixed_db}'")
-                            break
+            raw_low = raw_snapshot[w_pos].lower()
+            curr_low = words[w_pos].lower()
+            debounced_cands: List[str] = []
+            if raw_low.isascii():
+                for dbl, sgl in (("aa", "a"), ("ee", "e"), ("oo", "o")):
+                    if dbl in raw_low:
+                        debounced_cands.append(compose_telex(raw_low.replace(dbl, sgl, 1)))
+            else:
+                debounced_cands.extend(_vowel_modifier_variants_keep_tone(curr_low))
+
+            for debounced_syl in debounced_cands:
+                if debounced_syl != curr_low and is_valid_vietnamese_syllable(debounced_syl):
+                    prev_low = words[w_pos - 1].lower() if w_pos > 0 else ""
+                    next_low = words[w_pos + 1].lower() if w_pos + 1 < len(words) else ""
+                    if (
+                        (prev_low, debounced_syl) in VOWEL_DEBOUNCE_COMPOUNDS
+                        or (debounced_syl, next_low) in VOWEL_DEBOUNCE_COMPOUNDS
+                    ) and not (
+                        (prev_low, curr_low) in VOWEL_DEBOUNCE_COMPOUNDS
+                        or (curr_low, next_low) in VOWEL_DEBOUNCE_COMPOUNDS
+                    ):
+                        fixed_db = _match_case(raw_snapshot[w_pos], debounced_syl)
+                        words[w_pos] = fixed_db
+                        out_parts[part_idx] = (True, fixed_db)
+                        notes.append(f"Gỡ nhầm mũ/móc nguyên âm: '{raw_snapshot[w_pos]}' -> '{fixed_db}'")
+                        break
 
         return "".join(tok for _, tok in out_parts), notes
+
+    def demote_suspect_unikey_modifiers(self, text: str) -> str:
+        """Selectively strip diacritics from rare modified-vowel syllables (`lồi`, `thồng`, `tôn`, `trôn`, `vân`)
+        ONLY when their ASCII root has a high-frequency everyday competitor (`>= 8.8`), allowing a neural SLM
+        (`Sailor2-1B`) to contextually disambiguate real-word UniKey slips (`nghe lồi` -> `nghe lời`, while
+        preserving `mặt đường lồi lõm` -> `mặt đường lồi lõm` and mid-sentence proper names like `chị Vân`).
+        """
+        parts: List[Tuple[bool, str]] = []
+        for m in _TOKEN_RE.finditer(normalize_nfc(text)):
+            word_part, sep_part = m.group(1), m.group(2)
+            if word_part is not None:
+                parts.append((True, word_part))
+            elif sep_part is not None:
+                parts.append((False, sep_part))
+
+        word_indices = [idx for idx, (is_w, _) in enumerate(parts) if is_w]
+        out_parts = list(parts)
+
+        for w_pos, part_idx in enumerate(word_indices):
+            tok = parts[part_idx][1]
+            # Never demote mid-sentence capitalized proper names ('chị Vân', 'anh Tôn', 'bạn Khôi')
+            if w_pos > 0 and tok[0].isupper():
+                continue
+            low = tok.lower()
+            if low.isascii():
+                continue
+            parsed = parse_syllable(low)
+            if parsed is None:
+                continue
+            _, rhyme, tone_id = parsed
+            has_mod_vowel = any(v in rhyme for v in ("ă", "â", "ê", "ô", "ơ", "ư"))
+            if self.lexicon.get(low, 4.2) <= 4.5:
+                asc = strip_all_diacritics(low)
+                max_fq = self.ascii_max_freq.get(asc, 0.0)
+                # Modified-vowel slips (`lồi`->`loi`, `thồng`->`thong`) OR plain-vowel tone slips (`vảo`->`vao`)
+                if (has_mod_vowel and max_fq >= 8.8) or (not has_mod_vowel and tone_id != 0 and max_fq >= 9.1):
+                    out_parts[part_idx] = (True, _match_case(tok, asc))
+
+        return "".join(tok for _, tok in out_parts)
 
 
 def _match_case(orig: str, target: str) -> str:

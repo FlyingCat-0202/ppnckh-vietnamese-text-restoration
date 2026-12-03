@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "ViTelex Grammarly — Khôi Phục & Chuẩn Hóa Tiếng Việt AI",
+  "version": "2.0.0",
+  "description": "Trợ lý gõ tiếng Việt theo ngữ cảnh hội thoại & văn phong cá nhân kiểu Grammarly (chạy 100% offline qua Local SLM).",
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:8765/*"
+  ],
+  "background": {
+    "service_worker": "service-worker.js"
+  },
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "ViTelex Grammarly AI"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content/content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}

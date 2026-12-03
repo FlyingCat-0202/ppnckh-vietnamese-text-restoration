@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>ViTelex Grammarly AI</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <div class="logo">V</div>
+      <div>
+        <h1>ViTelex Grammarly</h1>
+        <p id="statusLine" class="status">Đang kiểm tra kết nối...</p>
+      </div>
+    </div>
+    <button id="togglePauseBtn" type="button" class="toggle-btn">Đang bật</button>
+  </header>
+
+  <section class="card">
+    <label for="contactMode">Chế độ nhận diện văn phong</label>
+    <select id="contactMode">
+      <option value="auto">Tự động theo khung chat (Messenger/Zalo/Telegram)</option>
+      <option value="manual">Cố định văn phong thủ công</option>
+    </select>
+
+    <div id="manualContactGroup" class="field-group">
+      <label for="manualContact">Văn phong mặc định / cố định</label>
+      <select id="manualContact">
+        <option value="ban_than">Bạn thân (giữ teencode: t, m, ko, dc, lm...)</option>
+        <option value="giang_vien">Giảng viên / Trang trọng (dạ, thưa, em...)</option>
+        <option value="cong_viec">Công việc / Email</option>
+      </select>
+    </div>
+
+    <div class="field-group">
+      <label for="debounceInput">Độ trễ hiện gợi ý khi ngừng gõ: <strong id="debounceLabel">600 ms</strong></label>
+      <input id="debounceInput" type="range" min="300" max="1500" step="100" value="600">
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="section-head">
+      <span>Bộ nhớ văn phong đã học</span>
+      <button id="refreshMemBtn" type="button" class="link-btn">Làm mới</button>
+    </div>
+    <pre id="memoryBox" class="memory-box">Đang tải...</pre>
+  </section>
+
+  <footer class="footer">
+    <span>Phím tắt: <strong>Tab</strong> nhận gợi ý • <strong>Alt+S</strong> kiểm tra/nhận ngay</span>
+  </footer>
+
+  <script src="popup.js"></script>
+</body>
+</html>

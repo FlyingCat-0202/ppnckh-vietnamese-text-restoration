@@ -100,8 +100,14 @@ VALID_RHYMES: Set[str] = {
 }
 
 
+_ZERO_WIDTH_RE_CHARS = ("\u200b", "\u200c", "\u200d", "\ufeff", "\u2060")
+
+
 def normalize_nfc(text: str) -> str:
-    """Normalize Unicode text to NFC so composed Vietnamese characters match cleanly."""
+    """Normalize Unicode text to NFC and strip zero-width editor artifacts (e.g. Messenger Lexical `\\u200b`)."""
+    for zw in _ZERO_WIDTH_RE_CHARS:
+        if zw in text:
+            text = text.replace(zw, "")
     return unicodedata.normalize("NFC", text)
 
 
@@ -404,6 +410,11 @@ HIGH_FREQ_SYLLABLES: Dict[str, float] = {
     "liệt": 8.2, "muối": 8.6, "tuyệt": 8.9, "luyện": 8.7, "quyền": 8.7, "nghiêng": 8.4,
     "cục": 8.7, "cực": 8.8, "ảo": 8.8, "đụng": 8.7, "dựng": 8.7, "chạm": 8.6, "tạm": 8.8,
     "mẫu": 8.8, "kiến": 8.9, "trúc": 8.7, "lớp": 9.1,
+    "nhục": 8.6, "nhã": 8.4, "chuyên": 8.9, "sỉ": 8.2, "phục": 8.8, "tục": 8.5, "gục": 8.4,
+    "chủ": 8.9, "hoàng": 8.6, "nội": 9.0, "dung": 8.8, "nguồn": 8.7, "luồng": 8.5,
+    "tồn": 8.6, "vốn": 8.7, "tốn": 8.7, "trốn": 8.6, "cẩn": 8.6, "thận": 8.7, "hồn": 8.6,
+    "tổ": 8.7, "cổ": 8.6, "đổ": 8.7, "nổ": 8.6, "lỗ": 8.6, "vỗ": 8.3, "thở": 8.6, "chở": 8.6,
+    "trưởng": 8.8, "thưởng": 8.7, "hưởng": 8.7, "lượng": 8.8, "tượng": 8.7,
 }
 
 # Productive core rhymes used to generate a broader valid Vietnamese syllable inventory

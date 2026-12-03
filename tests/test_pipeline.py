@@ -304,6 +304,179 @@ class TestCandidateGenerationAndPipeline(unittest.TestCase):
         # Must keep genuine 'mấy' when NOT in a bounced-vowel compound!
         self.assertEqual(pre.preprocess_sentence("có maasy người")[0], "có mấy người")
 
+    def test_unikey_on_missed_tone_and_circumflex_debounce(self) -> None:
+        pre = TelexKeystrokePreprocessor()
+        # UniKey-ON stop-coda missed tone ('đươc'->'được', 'biêt'->'biết', 'viêc'->'việc')
+        self.assertEqual(pre.preprocess_sentence("ko làm đươc viêc này")[0], "ko làm được việc này")
+        self.assertEqual(pre.preprocess_sentence("mình ko biêt nữa")[0], "mình ko biết nữa")
+        # UniKey-ON ghost toneless modified-vowel typos ('trơi'->'trời', 'bây giơ'->'bây giờ')
+        self.assertEqual(pre.preprocess_sentence("hôm nay trơi đẹp quá")[0], "hôm nay trời đẹp quá")
+        self.assertEqual(pre.preprocess_sentence("bây giơ tính sao")[0], "bây giờ tính sao")
+        # UniKey-ON circumflex double-tap bounce ('mấy ảo' -> 'máy ảo', while keeping 'mấy người')
+        self.assertEqual(pre.preprocess_sentence("bạn phải lm trên mấy ảo")[0], "bạn phải lm trên máy ảo")
+        self.assertEqual(pre.preprocess_sentence("có mấy người ở đây")[0], "có mấy người ở đây")
+        # UniKey-ON w-before-o ('mưới'->'mới', 'lướp'->'lớp') & stray-w horn ('nhực'->'nhục', 'giứp'->'giúp')
+        self.assertEqual(pre.preprocess_sentence("mưới chuyên sâu cho tiếng anh à")[0], "mới chuyên sâu cho tiếng anh à")
+        self.assertEqual(pre.preprocess_sentence("qua nhực nhã")[0], "qua nhục nhã")
+        self.assertEqual(pre.preprocess_sentence("học lướp mấy rồi")[0], "học lớp mấy rồi")
+        self.assertEqual(pre.preprocess_sentence("giứp mình với")[0], "giúp mình với")
+        # Must keep genuine Vietnamese 'ươ*' and 'ưc' words untouched!
+        self.assertEqual(pre.preprocess_sentence("mười người dưới nước")[0], "mười người dưới nước")
+        self.assertEqual(pre.preprocess_sentence("đau nhức thực sự")[0], "đau nhức thực sự")
+        # Real-word UniKey vowel-modifier slips ('nghe lồi' -> 'nghe lời', plus selective SLM demotion)
+        self.assertEqual(
+            pre.preprocess_sentence("gemini là một th ngu ko bt nghe lồi chủ nhân")[0],
+            "gemini là một th ngu ko bt nghe lời chủ nhân",
+        )
+        self.assertEqual(pre.demote_suspect_unikey_modifiers("bình thồng thôi"), "bình thong thôi")
+        self.assertEqual(pre.demote_suspect_unikey_modifiers("nội dung nào vảo PR nào"), "nội dung nào vao PR nào")
+        # Mid-sentence capitalized proper names ('chị Vân') must NEVER be demoted!
+        self.assertEqual(pre.demote_suspect_unikey_modifiers("hỏi chị Vân xem sao"), "hỏi chị Vân xem sao")
+        # Vowel compound plain->circumflex ('trời đát' -> 'trời đất')
+        self.assertEqual(pre.preprocess_sentence("ôi trời đát")[0], "ôi trời đất")
+
+    def test_lazykeyboard_reverse_ime_vni_viqr_and_surgical_guardrail(self) -> None:
+        from src.keystroke_guardrail import apply_surgical_keystroke_guardrail
+
+        pre = TelexKeystrokePreprocessor()
+        # 1. Reverse-IME English restoration ('mêting'->'meeting', 'rêviư'->'review', 'ưeb'->'web', 'ưao'->'wao')
+        self.assertEqual(
+            pre.preprocess_sentence("mai con` phair mêting và rêviư ưeb ưao")[0],
+            "mai còn phải meeting và review web wao",
+        )
+        # 2. VNI & Expressive key-hold ('d9i ho5c mafff' -> 'đi học mà')
+        self.assertEqual(pre.preprocess_sentence("ko d9i ho5c đâu mafff")[0], "ko đi học đâu mà")
+
+        # 3. Surgical Keystroke Guardrail blocks hallucination ('dduocjw'->'chuyển') & Active-IME over-correction ('cho'->'chỗ')
+        guarded, _ = apply_surgical_keystroke_guardrail(
+            raw_input="t ko đi học dduocjw đâu",
+            pre_slm_text="t ko đi học dduocjw đâu",
+            slm_pred="t ko đi học chuyển đâu",
+        )
+        self.assertEqual(guarded, "t ko đi học dduocjw đâu")
+
+        guarded_ime, _ = apply_surgical_keystroke_guardrail(
+            raw_input="đọc PR mới của hoàng và cho biết với comment",
+            pre_slm_text="đọc PR mới của hoàng và cho biết với comment",
+            slm_pred="đọc PR mới của hoàng và chỗ biết với comment",
+        )
+        self.assertEqual(guarded_ime, "đọc PR mới của hoàng và cho biết với comment")
+
+        # 4. Prior dialogue turn containing 'tại chỗ' MUST NEVER turn next turn's 'cho biết' into 'chỗ biết'!
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mem = UserStyleMemory(
+                storage_path=Path(tmpdir) / "style.json",
+                replay_buffer_path=Path(tmpdir) / "replay.jsonl",
+            )
+            eng = PersonalizedDialogueSLM(style_memory=mem)
+            eng.add_partner_turn("ban_than", "đọc vào là khác ngay tại chỗ\u200b")
+            res = eng.suggest("đọc PR mưới của hoàng và cho biết\u200b", contact_id="ban_than")
+            self.assertIn("cho biết", res.final_output)
+            self.assertNotIn("chỗ biết", res.final_output)
+
+    def test_english_protection_delete_and_windows_ime_corruptions(self) -> None:
+        from src.english_lexicon import is_english_word
+        from src.keystroke_guardrail import apply_surgical_keystroke_guardrail
+
+        splitter = VietnameseWordSplitter()
+        pre = TelexKeystrokePreprocessor()
+
+        # 1. English words & inflections (plus unknown CV+CV foreign words like 'karate') MUST NEVER split!
+        for en_tok in ("delete", "deleted", "deleting", "backspace", "remote", "home", "time", "demo", "sudo", "karate"):
+            self.assertEqual(splitter.split_token(en_tok), [en_tok], f"Falsely split English word: {en_tok}")
+
+        # 2. Raw Vietnamese Telex ('vis', 'nhuw', 'suawr', 'thif', 'nos', 'laf') must NEVER be misclassified as English!
+        for vn_tx in ("vis", "duj", "nhuw", "thif", "nos", "suawr", "laf", "cho", "con", "ban"):
+            self.assertFalse(is_english_word(vn_tx), f"Vietnamese token misclassified as English: {vn_tx}")
+
+        # 3. Both UniKey ('dêlte') and Windows 10/11 Built-in IME ('delêt', 'delête') restore to 'delete'!
+        self.assertEqual(
+            pre.preprocess_sentence("vis duj nhuw delete thif nos suawr laf")[0],
+            "ví dụ như delete thì nó sửa là",
+        )
+        self.assertEqual(
+            pre.preprocess_sentence("bấm nút delêt hoặc delête hoặc dêlte")[0],
+            "bấm nút delete hoặc delete hoặc delete",
+        )
+
+        # 4. Variable-length guardrail reverts SLM multi-word split ('delete' -> 'lề trét') back to 'delete'!
+        repaired, _ = apply_surgical_keystroke_guardrail(
+            raw_input="ví dụ như delete thì nó sửa là",
+            pre_slm_text="ví dụ như delete thì nó sửa là",
+            slm_pred="ví dụ như lề trét thì nó sửa là",
+        )
+        self.assertEqual(repaired, "ví dụ như delete thì nó sửa là")
+
+    def test_viterbi_bilingual_lid_and_illegal_syllable_guardrail(self) -> None:
+        from src.keystroke_guardrail import apply_surgical_keystroke_guardrail
+        from src.language_identifier import get_language_identifier
+
+        lid = get_language_identifier()
+        eng = PersonalizedDialogueSLM()
+
+        # 1. Pure English prompts ('how does', 'can you check it for me') MUST NEVER be altered!
+        for en_prompt in (
+            "how does",
+            "how does this connection participate in another transaction",
+            "can you check it for me",
+            "what is this",
+        ):
+            self.assertTrue(lid.is_predominantly_english(en_prompt), f"Failed LID on: {en_prompt}")
+            res = eng.suggest(en_prompt)
+            self.assertEqual(res.final_output, en_prompt)
+
+        # 2. Mixed VI + EN code-switching preserves English island ('how does', 'why it does not work')
+        pre = TelexKeystrokePreprocessor()
+        self.assertEqual(
+            pre.preprocess_sentence("cho t hoir how does casi transaction nayf chayj v")[0],
+            "cho t hỏi how does cái transaction này chạy v",
+        )
+        self.assertEqual(
+            pre.preprocess_sentence("t ko bt why it does not work lun as")[0],
+            "t ko bt why it does not work lun á",
+        )
+
+        # 3. Illegal non-Vietnamese syllable hallucinations ('đôé', 'thằngng') are surgically blocked!
+        guarded_illegal, _ = apply_surgical_keystroke_guardrail(
+            raw_input="how does",
+            pre_slm_text="how does",
+            slm_pred="hô đôé",
+        )
+        self.assertEqual(guarded_illegal, "how does")
+
+    def test_grammarly_daemon_state_diffs_code_skip_and_commit(self) -> None:
+        from scripts.grammarly_daemon import GrammarlyDaemonState, looks_like_code_or_url
+
+        # 1. Code, CLI commands, and URLs are skipped cleanly
+        self.assertTrue(looks_like_code_or_url("git push -u origin main"))
+        self.assertTrue(looks_like_code_or_url("https://github.com/FlyingCat-0202/repo"))
+        self.assertTrue(looks_like_code_or_url("def compute_loss(x, y):"))
+        self.assertFalse(looks_like_code_or_url("laajp trinhf trene android ko caanf dudnjgu code"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mem = UserStyleMemory(
+                storage_path=Path(tmpdir) / "style.json",
+                replay_buffer_path=Path(tmpdir) / "replay.jsonl",
+            )
+            eng = PersonalizedDialogueSLM(style_memory=mem)
+            state = GrammarlyDaemonState(eng, model_label="unit-test")
+
+            # 2. Suggestion produces word-level diffs
+            res = state.suggest("bạn phải lm trên mấy ảo", contact_id="ban_than")
+            self.assertTrue(res["has_changes"])
+            self.assertEqual(res["suggestion"], "bạn phải lm trên máy ảo")
+            self.assertTrue(any(d["op"] == "replace" and d["new"] == "máy" for d in res["diffs"]))
+
+            # 3. Post-edit commit updates UserStyleMemory and invalidates cache
+            commit_res = state.commit_feedback(
+                raw_text="mai di da banh ko m",
+                ai_suggestion="mai đi đã bảnh ko m",
+                user_final="mai đi đá banh ko m",
+                contact_id="ban_than",
+            )
+            self.assertTrue(commit_res["ok"])
+            self.assertGreaterEqual(len(commit_res["learned"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
