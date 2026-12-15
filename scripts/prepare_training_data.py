@@ -38,7 +38,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.synthetic_dataset import DEFAULT_CLEAN_SEEDS, make_teencode_preserving_pair
-from src.vietnamese_phonology import normalize_nfc
+from src.vietnamese_phonology import normalize_nfc, strip_all_diacritics
 
 _URL_RE = re.compile(r"https?://\S+|www\.\S+")
 _MULTI_SPACE_RE = re.compile(r"\s+")
@@ -144,6 +144,75 @@ def load_custom_text_files(paths: Sequence[Path]) -> List[str]:
     return sentences
 
 
+def load_excluded_eval_sentences(paths: Sequence[Path]) -> List[str]:
+    """Load clean target/input sentences from held-out eval JSONL/TXT files to prevent leakage."""
+    sentences: List[str] = []
+    for p in paths:
+        if not p.exists():
+            continue
+        for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if p.suffix.lower() == ".jsonl":
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                for key in ("target", "target_formal", "target_casual", "input"):
+                    val = rec.get(key)
+                    if isinstance(val, str):
+                        cleaned = clean_sentence_for_training(val)
+                        if cleaned:
+                            sentences.append(cleaned)
+            else:
+                cleaned = clean_sentence_for_training(line)
+                if cleaned:
+                    sentences.append(cleaned)
+    return sentences
+
+
+def _ascii_ngrams(sentence: str, n: int = 4) -> Set[Tuple[str, ...]]:
+    words = strip_all_diacritics(sentence).split()
+    if len(words) < n:
+        return set()
+    return {tuple(words[i : i + n]) for i in range(len(words) - n + 1)}
+
+
+def filter_eval_leakage(
+    clean_sentences: Sequence[str],
+    excluded_sentences: Sequence[str],
+    ngram_n: int = 4,
+    max_ngram_overlap: float = 0.50,
+) -> Tuple[List[str], int]:
+    """Remove exact, diacritic-insensitive, and high n-gram overlap near-duplicates of held-out eval sets."""
+    if not excluded_sentences:
+        return list(clean_sentences), 0
+
+    excl_exact: Set[str] = set(excluded_sentences)
+    excl_ascii: Set[str] = {strip_all_diacritics(s) for s in excluded_sentences}
+    excl_ngrams: Set[Tuple[str, ...]] = set()
+    for s in excluded_sentences:
+        excl_ngrams.update(_ascii_ngrams(s, n=ngram_n))
+
+    kept: List[str] = []
+    removed = 0
+    for s in clean_sentences:
+        s_asc = strip_all_diacritics(s)
+        if s in excl_exact or s_asc in excl_ascii:
+            removed += 1
+            continue
+        cand_ng = _ascii_ngrams(s, n=ngram_n)
+        if cand_ng and excl_ngrams:
+            overlap = len(cand_ng.intersection(excl_ngrams)) / len(cand_ng)
+            if overlap >= max_ngram_overlap:
+                removed += 1
+                continue
+        kept.append(s)
+
+    return kept, removed
+
+
 def build_datasets(
     clean_sentences: Sequence[str],
     out_dir: Path,
@@ -208,17 +277,18 @@ def main() -> None:
     parser.add_argument("--views-per-sentence", type=int, default=3, help="Noisy views per clean sentence.")
     parser.add_argument("--max-per-source", type=int, default=25000)
     parser.add_argument("--custom-txt", type=Path, nargs="*", default=[], help="Extra clean Vietnamese .txt files.")
+    parser.add_argument(
+        "--exclude-jsonl",
+        type=Path,
+        nargs="*",
+        default=[Path("data/sample_eval_casual_vn.jsonl"), Path("data/eval_v2_dialogue_style.jsonl")],
+        help="Held-out eval JSONL/TXT files whose exact & near-duplicate sentences are stripped from train/val.",
+    )
     parser.add_argument("--offline-demo", action="store_true", help="Skip HF downloads and use built-in seeds.")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
     pool: List[str] = []
-    # Always include curated conversational seeds
-    for s in DEFAULT_CLEAN_SEEDS:
-        cleaned = clean_sentence_for_training(s)
-        if cleaned:
-            pool.append(cleaned)
-
     if args.custom_txt:
         extra = load_custom_text_files(args.custom_txt)
         print(f"[Data] Thu được {len(extra):,} câu từ file custom.")
@@ -229,6 +299,20 @@ def main() -> None:
         pool.extend(hf_sents)
     else:
         print("[Data] Chế độ --offline-demo: dùng tập hạt giống nội bộ để test pipeline.")
+        for s in DEFAULT_CLEAN_SEEDS:
+            cleaned = clean_sentence_for_training(s)
+            if cleaned:
+                pool.append(cleaned)
+
+    # Strip exact & near-duplicate overlap with held-out evaluation sets before splitting
+    if not args.offline_demo and args.exclude_jsonl:
+        excluded = load_excluded_eval_sentences(args.exclude_jsonl)
+        pool, n_dropped = filter_eval_leakage(pool, excluded)
+        if n_dropped > 0:
+            print(f"[Anti-Leakage] Đã loại bỏ {n_dropped:,} câu trùng/gần trùng với tập eval giữ lại.")
+
+    if not pool:
+        raise SystemExit("Không thu được câu tiếng Việt sạch nào để tạo tập huấn luyện.")
 
     train_path, val_path, n_train, n_val = build_datasets(
         pool,

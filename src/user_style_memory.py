@@ -44,10 +44,14 @@ class UserStyleMemory:
         storage_path: Path = Path("data/user_memory/user_style_memory.json"),
         replay_buffer_path: Path = Path("data/user_memory/continual_lora_buffer.jsonl"),
         learning_rate: float = 2.5,
+        max_weight: float = 10.0,
+        min_hard_rule_count: int = 2,
     ) -> None:
         self.storage_path = Path(storage_path)
         self.replay_buffer_path = Path(replay_buffer_path)
         self.lr = learning_rate
+        self.max_weight = max_weight
+        self.min_hard_rule_count = max(1, min_hard_rule_count)
 
         # 1. Exact 2-word & 3-word raw phrase -> user preferred phrase (global & per-contact)
         #    Key format: f"{contact_id}||{raw_phrase_lower}" or f"*||{raw_phrase_lower}"
@@ -59,9 +63,9 @@ class UserStyleMemory:
         # 3. Global lexical preference: raw_low -> {target_word: weight}
         self.global_word_weights: Dict[str, Dict[str, float]] = {}
 
-        # 4. Contextual bigram weights:
+        # 4. Contextual bigram/trigram weights:
         #    left:  f"{prev_target_low}||{raw_low}" -> {target_word: weight}
-        #    right: f"{raw_low}||{next_raw_low}"    -> {target_word: weight}
+        #    right: f"{prev_target_low}||{raw_low}||{next_raw_low}" -> {target_word: weight}
         self.left_ctx_weights: Dict[str, Dict[str, float]] = {}
         self.right_ctx_weights: Dict[str, Dict[str, float]] = {}
 
@@ -70,6 +74,9 @@ class UserStyleMemory:
 
         # 6. Learned 1-to-N run-on word split overrides (e.g. 'nhuv' -> 'như v', 'truioi' -> 'trời ơi')
         self.split_overrides: Dict[str, str] = {}
+
+        # 6b. Observation counts before promoting a contact style edit into a hard `teencode_expand` rule
+        self.style_edit_counts: Dict[str, int] = {}
 
         # 7. Contact metadata & style statistics (e.g. formality hints, preferred ending particles)
         self.contact_profiles: Dict[str, Dict[str, object]] = {
@@ -106,6 +113,7 @@ class UserStyleMemory:
             self.right_ctx_weights = data.get("right_ctx_weights", {})
             self.personal_entities = data.get("personal_entities", {})
             self.split_overrides = data.get("split_overrides", {})
+            self.style_edit_counts = data.get("style_edit_counts", {})
             self.contact_profiles.update(data.get("contact_profiles", {}))
             self.total_interactions = int(data.get("total_interactions", 0))
             self.total_user_edits = int(data.get("total_user_edits", 0))
@@ -122,6 +130,7 @@ class UserStyleMemory:
             "right_ctx_weights": self.right_ctx_weights,
             "personal_entities": self.personal_entities,
             "split_overrides": self.split_overrides,
+            "style_edit_counts": self.style_edit_counts,
             "contact_profiles": self.contact_profiles,
             "total_interactions": self.total_interactions,
             "total_user_edits": self.total_user_edits,
@@ -139,10 +148,26 @@ class UserStyleMemory:
                 "edit_count": 0,
             }
 
-    @staticmethod
-    def _bump(table: Dict[str, Dict[str, float]], key: str, target: str, delta: float) -> None:
+    def _bump(self, table: Dict[str, Dict[str, float]], key: str, target: str, delta: float) -> None:
         bucket = table.setdefault(key, {})
-        bucket[target] = round(bucket.get(target, 0.0) + delta, 4)
+        updated = bucket.get(target, 0.0) + delta
+        # Clip online weights to prevent single repeated patterns from overwhelming the base SLM
+        clamped = max(-self.max_weight, min(self.max_weight, updated))
+        bucket[target] = round(clamped, 4)
+
+    def _record_hard_style_rule(
+        self, contact_id: str, prof: Dict[str, object], raw_low: str, target: str
+    ) -> bool:
+        """Promote a style rewrite into hard `teencode_expand` only after repeated consistent edits."""
+        key = f"{contact_id}||{raw_low}||{target}"
+        count = int(self.style_edit_counts.get(key, 0)) + 1
+        self.style_edit_counts[key] = count
+        if count >= self.min_hard_rule_count:
+            tc_map = prof.setdefault("teencode_expand", {})
+            if isinstance(tc_map, dict):
+                tc_map[raw_low] = target
+            return True
+        return False
 
     # ------------------------------------------------------------------
     # Scoring & Inference Application
@@ -175,7 +200,8 @@ class UserStyleMemory:
             or (any(c.isupper() for c in cand_norm) and not any(c.isupper() for c in raw_word))
         )
         c_key = f"{contact_id}||{raw_low}"
-        c_mult = 1.25 if is_style_or_case else 0.0
+        # Allow soft contact-level anti-overcorrection (keeping raw_low) without hard-locking homographs
+        c_mult = 1.25 if is_style_or_case else (0.65 if cand_low == raw_low else 0.0)
         score += self.contact_word_weights.get(c_key, {}).get(cand_norm, 0.0) * c_mult
 
         # 2. Contextual bigram/trigram weights (prev word including <BOS> + next raw word)
@@ -274,7 +300,12 @@ class UserStyleMemory:
                 (self.contact_word_weights, f"{contact_id}||{raw_low}"),
                 (self.global_word_weights, raw_low),
                 (self.left_ctx_weights, f"{normalize_nfc(prev_w.lower())}||{raw_low}" if prev_w else ""),
-                (self.right_ctx_weights, f"{raw_low}||{normalize_nfc(next_raw.lower())}" if next_raw else ""),
+                (
+                    self.right_ctx_weights,
+                    f"{normalize_nfc(prev_w.lower())}||{raw_low}||{normalize_nfc(next_raw.lower())}"
+                    if (prev_w and next_raw)
+                    else "",
+                ),
             ):
                 if key and key in tbl:
                     cand_pool.update(tbl[key].keys())
@@ -423,9 +454,7 @@ class UserStyleMemory:
                     )
                 # Detect Contact Register / Teencode Style Preference (e.g. 'ko' -> 'không' or 'không' -> 'ko')
                 elif strip_all_diacritics(uw).lower() != strip_all_diacritics(rw_low):
-                    tc_map = prof.setdefault("teencode_expand", {})
-                    if isinstance(tc_map, dict):
-                        tc_map[rw_low] = uw
+                    self._record_hard_style_rule(contact_id, prof, rw_low, uw)
                     updates.append(
                         LearnedUpdate(
                             "contact_style",
@@ -438,9 +467,8 @@ class UserStyleMemory:
                     )
                 else:
                     # If user reverted AI's teencode expansion back to raw teencode (e.g. 'không' -> 'ko')
-                    tc_map = prof.setdefault("teencode_expand", {})
-                    if isinstance(tc_map, dict) and rw_low == uw.lower() and aw.lower() != uw.lower():
-                        tc_map[rw_low] = uw
+                    if rw_low == uw.lower() and aw.lower() != uw.lower():
+                        self._record_hard_style_rule(contact_id, prof, rw_low, uw)
                     updates.append(
                         LearnedUpdate(
                             "context_word",
@@ -502,12 +530,9 @@ class UserStyleMemory:
                                 )
                             )
                         else:
-                            # Only add to unconditional `teencode_expand` if it is a genuine shorthand/style rewrite
-                            # (never lock homograph diacritics like 'ma'->'mà' unconditionally!)
+                            # Only promote to hard `teencode_expand` after repeated consistent shorthand/style rewrites
                             if (i2 - i1) == 1 and strip_all_diacritics(u_span).lower() != strip_all_diacritics(r_span).lower():
-                                tc_map = prof.setdefault("teencode_expand", {})
-                                if isinstance(tc_map, dict):
-                                    tc_map[r_span] = u_span
+                                self._record_hard_style_rule(contact_id, prof, r_span, u_span)
                             updates.append(
                                 LearnedUpdate(
                                     "contact_style",

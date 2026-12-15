@@ -477,6 +477,100 @@ class TestCandidateGenerationAndPipeline(unittest.TestCase):
             self.assertTrue(commit_res["ok"])
             self.assertGreaterEqual(len(commit_res["learned"]), 1)
 
+    def test_right_ctx_trigram_lookup_and_anti_overfit_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mem = UserStyleMemory(
+                storage_path=Path(tmpdir) / "style.json",
+                replay_buffer_path=Path(tmpdir) / "replay.jsonl",
+                learning_rate=2.5,
+                max_weight=5.0,
+                min_hard_rule_count=2,
+            )
+            # 1. Populate ONLY right_ctx_weights (3-part key) and verify cand_pool retrieves it
+            mem._bump(mem.right_ctx_weights, "ăn||chao||nóng", "cháo", 3.5)
+            refined, notes = mem.apply_learned_overrides(
+                raw_words=["ăn", "chao", "nóng"],
+                current_words=["ăn", "chảo", "nóng"],
+                contact_id="ban_than",
+            )
+            self.assertEqual(refined, ["ăn", "cháo", "nóng"])
+            self.assertTrue(any("cháo" in n for n in notes))
+
+            # 2. Repeated updates clip at max_weight instead of growing unboundedly
+            for _ in range(10):
+                mem._bump(mem.global_word_weights, "testw", "tết", 2.5)
+            self.assertEqual(mem.global_word_weights["testw"]["tết"], 5.0)
+
+            # 3. Single style edit must NOT hard-lock teencode_expand; second consistent edit promotes it
+            mem.learn_from_feedback(
+                raw_input="t ko di",
+                ai_output="t ko đi",
+                user_final="t không đi",
+                contact_id="ban_than",
+                persist=False,
+            )
+            self.assertNotIn("ko", mem.contact_profiles["ban_than"]["teencode_expand"])
+            mem.learn_from_feedback(
+                raw_input="m ko di",
+                ai_output="m ko đi",
+                user_final="m không đi",
+                contact_id="ban_than",
+                persist=False,
+            )
+            self.assertEqual(mem.contact_profiles["ban_than"]["teencode_expand"].get("ko"), "không")
+
+    def test_en_mask_preserves_learned_personal_entity_casing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mem = UserStyleMemory(
+                storage_path=Path(tmpdir) / "style.json",
+                replay_buffer_path=Path(tmpdir) / "replay.jsonl",
+            )
+            eng = PersonalizedDialogueSLM(style_memory=mem)
+            r1 = eng.suggest("da em da cap nhat xong slm roi thay", contact_id="giang_vien")
+            eng.commit_user_turn(
+                raw_input="da em da cap nhat xong slm roi thay",
+                ai_suggestion=r1.final_output,
+                user_final_text="dạ em đã cập nhật xong SLM rồi thầy",
+                contact_id="giang_vien",
+                persist=False,
+            )
+            self.assertEqual(mem.personal_entities.get("slm"), "SLM")
+
+            # Next turn: LID tags 'slm' as EN, yet learned personal entity 'SLM' MUST survive en_mask!
+            r2 = eng.suggest("da mo hinh slm chay nhanh va ko ton ram thay oi", contact_id="giang_vien")
+            self.assertIn("SLM", r2.final_output.split())
+            self.assertNotIn("slm", r2.final_output.split())
+
+    def test_prepare_training_data_leakage_filter_and_corpus_bigrams(self) -> None:
+        from scripts.prepare_training_data import filter_eval_leakage
+        from src.contextual_scorer import StatisticalCollocationScorer
+
+        excluded = ["hôm nay đi ăn phở bò với bạn bè rất vui"]
+        candidates = [
+            "hôm nay đi ăn phở bò với bạn bè rất vui",       # exact duplicate
+            "hom nay di an pho bo voi ban be rat vui",       # diacritic-stripped duplicate
+            "hôm nay đi ăn phở bò với bạn bè ở quận nhất",   # high 4-gram overlap near-duplicate
+            "sinh viên khoa công nghệ thông tin làm đồ án",  # unrelated clean sentence
+        ]
+        kept, n_removed = filter_eval_leakage(candidates, excluded)
+        self.assertEqual(n_removed, 3)
+        self.assertEqual(kept, ["sinh viên khoa công nghệ thông tin làm đồ án"])
+
+        # Empty / disabled curated bigrams must NOT silently fall back to hardcoded CONVERSATIONAL_BIGRAMS
+        empty_stat = StatisticalCollocationScorer(use_curated_bigrams=False)
+        self.assertEqual(empty_stat.bigrams, {})
+        explicit_empty = StatisticalCollocationScorer(bigrams={})
+        self.assertEqual(explicit_empty.bigrams, {})
+
+        # Data-driven corpus bigrams learn strictly from provided clean sentences
+        corpus_stat = StatisticalCollocationScorer.from_corpus(
+            ["bánh cuốn nóng ngon lắm", "ăn bánh cuốn nóng buổi sáng"],
+            min_count=2,
+        )
+        self.assertIn(("bánh", "cuốn"), corpus_stat.bigrams)
+        self.assertIn(("cuốn", "nóng"), corpus_stat.bigrams)
+        self.assertNotIn(("phở", "bò"), corpus_stat.bigrams)
+
 
 if __name__ == "__main__":
     unittest.main()
