@@ -140,14 +140,18 @@ def build_bamibert_model_class():
             dropout: float = 0.1,
             action_loss_weight: float = 0.35,
             label_smoothing: float = 0.05,
+            pooling: str = "mean",
             trust_remote_code: bool = True,
             from_scratch_config: Optional[object] = None,
         ) -> None:
             super().__init__()
+            if pooling not in ("mean", "first"):
+                raise ValueError(f"Unsupported pooling='{pooling}'. Expected 'mean' or 'first'.")
             self.backbone_name = backbone_name
             self.vocab_size = vocab_size
             self.action_loss_weight = action_loss_weight
             self.label_smoothing = label_smoothing
+            self.pooling = pooling
 
             if from_scratch_config is not None:
                 self.encoder = AutoModel.from_config(from_scratch_config)
@@ -176,7 +180,7 @@ def build_bamibert_model_class():
             hidden_states: torch.Tensor,
             word_spans_batch: Sequence[Sequence[Tuple[int, int]]],
         ) -> Tuple[torch.Tensor, torch.Tensor]:
-            """Mean-pool subword hidden states back into word-level contextual vectors [B, MaxW, H]."""
+            """Pool subword hidden states into word-level contextual vectors [B, MaxW, H] ('mean' or 'first')."""
             bsz, _seq_len, dim = hidden_states.shape
             max_words = max((len(sp) for sp in word_spans_batch), default=1)
             word_repr = hidden_states.new_zeros((bsz, max_words, dim))
@@ -184,7 +188,10 @@ def build_bamibert_model_class():
 
             for b, spans in enumerate(word_spans_batch):
                 for w_idx, (s, e) in enumerate(spans):
-                    word_repr[b, w_idx] = hidden_states[b, s:e].mean(dim=0)
+                    if self.pooling == "first":
+                        word_repr[b, w_idx] = hidden_states[b, s]
+                    else:
+                        word_repr[b, w_idx] = hidden_states[b, s:e].mean(dim=0)
                     word_mask[b, w_idx] = True
 
             return word_repr, word_mask
@@ -240,6 +247,7 @@ def build_bamibert_model_class():
                 "vocab_size": len(vocab),
                 "action_loss_weight": self.action_loss_weight,
                 "label_smoothing": self.label_smoothing,
+                "pooling": self.pooling,
             }
             (save_dir / "model_meta.json").write_text(
                 json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -268,6 +276,7 @@ def build_bamibert_model_class():
                 vocab_size=len(vocab),
                 action_loss_weight=meta.get("action_loss_weight", 0.35),
                 label_smoothing=meta.get("label_smoothing", 0.05),
+                pooling=meta.get("pooling", "mean"),
                 from_scratch_config=cfg,
             )
             dev = device or ("cuda" if torch.cuda.is_available() else "cpu")

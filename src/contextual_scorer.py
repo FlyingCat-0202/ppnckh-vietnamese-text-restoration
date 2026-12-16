@@ -17,6 +17,7 @@ from __future__ import annotations
 import math
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -175,11 +176,45 @@ class StatisticalCollocationScorer:
         bigrams: Optional[Dict[Tuple[str, str], float]] = None,
         alpha_lm: float = 0.55,
         beta_channel: float = 1.00,
+        use_curated_bigrams: bool = True,
     ) -> None:
         self.lexicon = lexicon or build_syllable_lexicon()
-        self.bigrams = bigrams or CONVERSATIONAL_BIGRAMS
+        if bigrams is not None:
+            self.bigrams = bigrams
+        else:
+            self.bigrams = CONVERSATIONAL_BIGRAMS if use_curated_bigrams else {}
         self.alpha_lm = alpha_lm
         self.beta_channel = beta_channel
+
+    @classmethod
+    def from_corpus(
+        cls,
+        clean_sentences: Sequence[str],
+        min_count: int = 2,
+        max_bigrams: int = 50000,
+        lexicon: Optional[Dict[str, float]] = None,
+        alpha_lm: float = 0.55,
+        beta_channel: float = 1.00,
+    ) -> "StatisticalCollocationScorer":
+        """Build a data-driven bigram table strictly from a clean training corpus (avoids hardcoded eval leakage)."""
+        counts: Counter = Counter()
+        for sent in clean_sentences:
+            toks = [w for w in normalize_nfc(sent.lower()).split() if w.isalpha()]
+            for i in range(len(toks) - 1):
+                counts[(toks[i], toks[i + 1])] += 1
+
+        learned: Dict[Tuple[str, str], float] = {}
+        for pair, cnt in counts.most_common(max_bigrams):
+            if cnt < min_count:
+                break
+            learned[pair] = round(min(5.2, 1.5 + math.log(cnt)), 3)
+        return cls(
+            lexicon=lexicon,
+            bigrams=learned,
+            alpha_lm=alpha_lm,
+            beta_channel=beta_channel,
+            use_curated_bigrams=False,
+        )
 
     def _unigram_score(self, phrase: str) -> float:
         parts = phrase.lower().split()

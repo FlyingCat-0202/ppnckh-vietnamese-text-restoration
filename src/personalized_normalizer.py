@@ -244,12 +244,22 @@ class PersonalizedDialogueSLM:
                     contact_id=contact_id,
                     dialogue_entities=dial_entities if self.enable_dialogue_context else None,
                 )
-                # Ensure UserStyleMemory never overwrites Viterbi-HMM English island tokens ('can', 'it', 'me', 'how')
+                # Ensure UserStyleMemory never corrupts Viterbi-HMM English island tokens ('can', 'it', 'me', 'how'),
+                # while still respecting explicitly learned personal entities / casing rules (e.g. 'slm' -> 'SLM').
                 if len(refined_words) == len(en_mask):
                     slm_in_toks = slm_input.split()
                     for idx_m, is_en in enumerate(en_mask):
                         if is_en and idx_m < len(slm_in_toks):
-                            refined_words[idx_m] = slm_in_toks[idx_m]
+                            raw_m_low = normalize_nfc(slm_in_toks[idx_m].lower())
+                            learned_ent = self.style_memory.personal_entities.get(raw_m_low)
+                            if learned_ent and refined_words[idx_m] == learned_ent:
+                                continue
+                            if refined_words[idx_m].lower() == raw_m_low and refined_words[idx_m] != slm_in_toks[idx_m]:
+                                continue
+                            if refined_words[idx_m] != slm_in_toks[idx_m]:
+                                refined_words[idx_m] = slm_in_toks[idx_m]
+                                if idx_m < len(raw_words):
+                                    mem_notes = [n for n in mem_notes if f"'{raw_words[idx_m]}'" not in n]
                 applied_notes.extend(mem_notes)
             else:
                 # Ablation mode: Dialogue Context ONLY (no UserStyleMemory)

@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import random
 import sys
 import time
 from collections import Counter
@@ -47,6 +48,8 @@ from src.bamibert_model import (
 )
 from src.candidate_generator import VietnameseCandidateGenerator
 from src.contextual_scorer import ViTelexNormalizer
+from src.evaluate import compute_metrics
+from src.synthetic_dataset import make_teencode_preserving_pair
 from src.teencode_lexicon import PRESERVED_TEENCODE_TOKENS, PROTECTED_CODE_SWITCH_WORDS
 from src.vietnamese_phonology import is_valid_vietnamese_syllable, normalize_nfc
 
@@ -104,6 +107,23 @@ def main() -> None:
     parser.add_argument("--encoder-lr", type=float, default=3e-5)
     parser.add_argument("--head-lr", type=float, default=3e-4)
     parser.add_argument("--max-subwords", type=int, default=160)
+    parser.add_argument(
+        "--pooling",
+        choices=["mean", "first"],
+        default="mean",
+        help="Subword-to-word pooling strategy ('first' aligns 1-to-1 with Notebook 02 ONNX export).",
+    )
+    parser.add_argument(
+        "--dynamic-noise",
+        action="store_true",
+        help="Regenerate fresh synthetic noise views on the fly each epoch from clean targets to reduce overfitting.",
+    )
+    parser.add_argument(
+        "--patience",
+        type=int,
+        default=2,
+        help="Early stopping patience (epochs without Val F0.5 improvement; 0 disables early stopping).",
+    )
     parser.add_argument("--save-every-steps", type=int, default=300, help="Atomic checkpoint save interval.")
     parser.add_argument("--resume", action="store_true", help="Auto-resume from last_training_state.pt in output-dir.")
     parser.add_argument("--no-grad-checkpointing", action="store_true")
@@ -151,14 +171,34 @@ def main() -> None:
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
 
     class RestoreDataset(Dataset):
-        def __init__(self, pairs: Sequence[Tuple[List[str], List[str]]]) -> None:
+        def __init__(
+            self,
+            pairs: Sequence[Tuple[List[str], List[str]]],
+            dynamic_noise: bool = False,
+            base_seed: int = 42,
+        ) -> None:
             self.pairs = pairs
+            self.dynamic_noise = dynamic_noise
+            self.base_seed = base_seed
+            self.epoch = 1
+
+        def set_epoch(self, epoch: int) -> None:
+            self.epoch = epoch
 
         def __len__(self) -> int:
             return len(self.pairs)
 
         def __getitem__(self, idx: int) -> Dict[str, object]:
             inp_words, tgt_words = self.pairs[idx]
+            if self.dynamic_noise:
+                # Resample noise per epoch on the fly so the model does not memorize fixed corruption patterns
+                local_rng = random.Random(self.base_seed + self.epoch * 1_000_003 + idx)
+                dyn_in, dyn_tgt, _ = make_teencode_preserving_pair(" ".join(tgt_words), local_rng)
+                dyn_in_w = dyn_in.split()
+                dyn_tgt_w = dyn_tgt.split()
+                if len(dyn_in_w) == len(dyn_tgt_w) and dyn_in_w:
+                    inp_words, tgt_words = dyn_in_w, dyn_tgt_w
+
             input_ids, spans = encode_words_with_spans(tokenizer, inp_words, max_subwords=args.max_subwords)
             n_words = len(spans)
             syl_labels: List[int] = []
@@ -189,6 +229,8 @@ def main() -> None:
                 "spans": spans,
                 "syl_labels": syl_labels,
                 "act_labels": act_labels,
+                "inp_words": list(inp_words[:n_words]),
+                "tgt_words": list(tgt_words[:n_words]),
             }
 
     def collate_fn(batch: List[Dict[str, object]]) -> Dict[str, object]:
@@ -198,6 +240,8 @@ def main() -> None:
         ids_padded, attn_padded = [], []
         syl_padded, act_padded = [], []
         spans_batch = []
+        inp_words_batch = []
+        tgt_words_batch = []
 
         for item in batch:
             ids = item["input_ids"]
@@ -205,6 +249,8 @@ def main() -> None:
             ids_padded.append(ids + [pad_id] * pad_n)
             attn_padded.append([1] * len(ids) + [0] * pad_n)
             spans_batch.append(item["spans"])
+            inp_words_batch.append(item["inp_words"])
+            tgt_words_batch.append(item["tgt_words"])
 
             w_pad = max_w - len(item["syl_labels"])
             syl_padded.append(item["syl_labels"] + [-100] * w_pad)
@@ -216,10 +262,13 @@ def main() -> None:
             "word_spans": spans_batch,
             "syllable_labels": torch.tensor(syl_padded, dtype=torch.long),
             "action_labels": torch.tensor(act_padded, dtype=torch.long),
+            "inp_words": inp_words_batch,
+            "tgt_words": tgt_words_batch,
         }
 
+    train_dataset = RestoreDataset(train_pairs, dynamic_noise=args.dynamic_noise, base_seed=args.seed)
     train_loader = DataLoader(
-        RestoreDataset(train_pairs),
+        train_dataset,
         batch_size=args.batch_size,
         shuffle=True,
         collate_fn=collate_fn,
@@ -227,7 +276,7 @@ def main() -> None:
         pin_memory=(device == "cuda"),
     )
     val_loader = DataLoader(
-        RestoreDataset(val_pairs),
+        RestoreDataset(val_pairs, dynamic_noise=False, base_seed=args.seed),
         batch_size=args.batch_size,
         shuffle=False,
         collate_fn=collate_fn,
@@ -236,7 +285,7 @@ def main() -> None:
     )
 
     model_cls = build_bamibert_model_class()
-    model = model_cls(backbone_name=args.backbone, vocab_size=len(vocab))
+    model = model_cls(backbone_name=args.backbone, vocab_size=len(vocab), pooling=args.pooling)
     if not args.no_grad_checkpointing:
         model.enable_gradient_checkpointing()
     model = model.to(device)
@@ -268,7 +317,8 @@ def main() -> None:
 
     use_bf16 = device == "cuda" and torch.cuda.is_bf16_supported()
     amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
-    best_val_acc = -1.0
+    best_val_f05 = -1.0
+    epochs_without_improve = 0
     start_epoch = 1
     resume_step = 0
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -280,7 +330,7 @@ def main() -> None:
             {
                 "epoch": ep,
                 "step_in_epoch": st,
-                "best_val_acc": best,
+                "best_val_f05": best,
                 "model_state": model.state_dict(),
                 "optimizer_state": optimizer.state_dict(),
                 "scheduler_state": scheduler.state_dict(),
@@ -297,13 +347,14 @@ def main() -> None:
         scheduler.load_state_dict(st_obj["scheduler_state"])
         start_epoch = st_obj["epoch"]
         resume_step = st_obj.get("step_in_epoch", 0)
-        best_val_acc = st_obj.get("best_val_acc", -1.0)
-        print(f"[Resume OK] Tiếp tục từ Epoch {start_epoch}, step {resume_step} | Best Acc: {best_val_acc*100:.2f}%")
+        best_val_f05 = st_obj.get("best_val_f05", st_obj.get("best_val_acc", -1.0))
+        print(f"[Resume OK] Tiếp tục từ Epoch {start_epoch}, step {resume_step} | Best Val F0.5: {best_val_f05*100:.2f}%")
 
     # Prepare candidate generator once for end-of-epoch live sanity check
     cand_gen = VietnameseCandidateGenerator()
 
     for epoch in range(start_epoch, args.epochs + 1):
+        train_dataset.set_epoch(epoch)
         t0 = time.perf_counter()
         model.train()
         running_loss = 0.0
@@ -349,7 +400,7 @@ def main() -> None:
                 optimizer.zero_grad()
 
             if step % args.save_every_steps == 0:
-                _atomic_save_state(epoch, step, best_val_acc)
+                _atomic_save_state(epoch, step, best_val_f05)
                 print(f"  [Checkpoint] Saved atomic state at Epoch {epoch}, step {step}")
 
             if step % 100 == 0 or step == len(train_loader):
@@ -365,6 +416,9 @@ def main() -> None:
         total_syl = 0
         correct_act = 0
         total_act = 0
+        val_inputs_str: List[str] = []
+        val_targets_str: List[str] = []
+        val_preds_str: List[str] = []
 
         with torch.no_grad():
             for batch in val_loader:
@@ -402,21 +456,37 @@ def main() -> None:
                 correct_act += int((act_pred[valid_a] == act_labels[valid_a]).sum().item())
                 total_act += int(valid_a.sum().item())
 
+                syl_pred_cpu = syl_pred.cpu().tolist()
+                for inp_w, tgt_w, pred_ids in zip(batch["inp_words"], batch["tgt_words"], syl_pred_cpu):
+                    dec_w = [
+                        w_in if pred_ids[k] == KEEP_ID else vocab.get_syllable(pred_ids[k])
+                        for k, w_in in enumerate(inp_w)
+                    ]
+                    val_inputs_str.append(" ".join(inp_w))
+                    val_targets_str.append(" ".join(tgt_w))
+                    val_preds_str.append(" ".join(dec_w))
+
         val_loss /= max(len(val_loader), 1)
         syl_acc = correct_syl / max(total_syl, 1)
         act_acc = correct_act / max(total_act, 1)
+        val_metrics = compute_metrics(val_inputs_str, val_targets_str, val_preds_str, [])
         elapsed = time.perf_counter() - t0
         print(
             f"\n[Epoch {epoch}/{args.epochs} - {elapsed:.1f}s] "
-            f"Val Loss: {val_loss:.4f} | Syllable Acc: {syl_acc*100:.2f}% | Action Gate Acc: {act_acc*100:.2f}%"
+            f"Val Loss: {val_loss:.4f} | F0.5: {val_metrics.f05*100:.2f}% | "
+            f"Over-Corr: {val_metrics.over_correction_rate*100:.2f}% | "
+            f"Syl Acc: {syl_acc*100:.2f}% | Action Gate Acc: {act_acc*100:.2f}%"
         )
 
-        if syl_acc >= best_val_acc:
-            best_val_acc = syl_acc
+        if val_metrics.f05 > best_val_f05:
+            best_val_f05 = val_metrics.f05
+            epochs_without_improve = 0
             model.save_checkpoint(args.output_dir, tokenizer, vocab)
-            print(f"  -> Đã lưu best checkpoint vào {args.output_dir}")
+            print(f"  -> Đã lưu best checkpoint (Val F0.5={best_val_f05*100:.2f}%) vào {args.output_dir}")
+        else:
+            epochs_without_improve += 1
 
-        _atomic_save_state(epoch + 1, 0, best_val_acc)
+        _atomic_save_state(epoch + 1, 0, best_val_f05)
 
         # Live contextual sanity check using the saved checkpoint
         if (args.output_dir / "virestore_weights.pt").exists():
@@ -428,7 +498,11 @@ def main() -> None:
                 print(f"    {s:<44} => {res.normalized} ({res.latency_ms:.1f} ms)")
             print()
 
-    print(f"Huấn luyện hoàn tất! Best Validation Syllable Accuracy: {best_val_acc*100:.2f}%")
+        if args.patience > 0 and epochs_without_improve >= args.patience:
+            print(f"[Early Stopping] Val F0.5 không cải thiện sau {args.patience} epoch liên tiếp — dừng huấn luyện.")
+            break
+
+    print(f"Huấn luyện hoàn tất! Best Validation F0.5: {best_val_f05*100:.2f}%")
     print(
         f"Chạy thử ngay:\n"
         f"  python scripts/demo_cli.py --scorer trained-bamibert --ckpt {args.output_dir} --interactive"
